@@ -5,12 +5,21 @@ import 'package:simple_store_app1/core/network/token_storage.dart';
 class AuthInterceptor extends Interceptor {
   final Dio dio;
 
+  bool _isRefreshing = false;
+  List<RequestOptions> _queue = [];
+
   AuthInterceptor(this.dio);
 
   @override
   void onRequest(
       RequestOptions options,
       RequestInterceptorHandler handler) async {
+
+    // skip auth for refresh request
+    if (options.extra["skipAuth"] == true) {
+      return handler.next(options);
+    }
+
     final token = await TokenStorage.getAccessToken();
 
     if (token != null) {
@@ -24,6 +33,7 @@ class AuthInterceptor extends Interceptor {
   void onError(
       DioException err,
       ErrorInterceptorHandler handler) async {
+
     if (err.response?.statusCode == 401 &&
         err.requestOptions.extra["retried"] != true) {
 
@@ -33,6 +43,14 @@ class AuthInterceptor extends Interceptor {
         return handler.next(err);
       }
 
+      // 👇 لو في refresh شغال
+      if (_isRefreshing) {
+        _queue.add(err.requestOptions);
+        return;
+      }
+
+      _isRefreshing = true;
+
       try {
         final response = await dio.post(
           "/auth/refresh",
@@ -41,12 +59,14 @@ class AuthInterceptor extends Interceptor {
         );
 
         final newAccessToken = response.data["accessToken"];
+        final newRefreshToken = response.data["refreshToken"];
 
         await TokenStorage.saveTokens(
           accessToken: newAccessToken,
-          refreshToken: refreshToken,
+          refreshToken: newRefreshToken,
         );
 
+        // 👇 اعادة تنفيذ الريكويست القديم
         final requestOptions = err.requestOptions;
 
         requestOptions.headers["Authorization"] =
@@ -54,14 +74,26 @@ class AuthInterceptor extends Interceptor {
 
         requestOptions.extra["retried"] = true;
 
-        final clonedResponse = await dio.fetch(requestOptions);
+        final responseRetry = await dio.fetch(requestOptions);
 
-        return handler.resolve(clonedResponse);
-      } catch (_) {
+        // 👇 تنفيذ كل الطلبات اللي كانت مستنية
+        for (var req in _queue) {
+          req.headers["Authorization"] = "Bearer $newAccessToken";
+          dio.fetch(req);
+        }
+
+        _queue.clear();
+
+        return handler.resolve(responseRetry);
+
+      } catch (e) {
         await TokenStorage.clearTokens();
         return handler.next(err);
+      } finally {
+        _isRefreshing = false;
       }
     }
+
     handler.next(err);
   }
 }
